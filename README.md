@@ -8,20 +8,7 @@ The short answer is that the defaults catch a loud brute force but miss a slow, 
 
 ## Architecture
 
-```
-                         labnet (VirtualBox internal, 10.10.10.0/24)
-                         isolated, no route to the internet
-
-   KALI-LAB                DC01                 CLIENT01              WAZUH
-   10.10.10.40             10.10.10.10          10.10.10.30          10.10.10.20
-   attacker (NetExec)      domain controller    domain workstation   SIEM (Wazuh 4.14)
-        |                   lab.local            |                       ^
-        |  SMB auth         + Wazuh agent        + Wazuh agent           |
-        +------ attacks --------> DC01           |                       |
-                                   \             |                       |
-                                    \--- Windows Security events (4625) --+
-                                        shipped by the agents to Wazuh
-```
+![Lab architecture: a Kali attacker, a Windows AD domain controller and workstation, and a Wazuh SIEM, all on an isolated network](images/architecture.svg)
 
 | Machine | Role | OS | IP |
 | --- | --- | --- | --- |
@@ -30,7 +17,10 @@ The short answer is that the defaults catch a loud brute force but miss a slow, 
 | CLIENT01 | Domain-joined workstation | Windows 10 Pro | 10.10.10.30 |
 | KALI-LAB | Attacker | Kali Linux 2024.4, NetExec | 10.10.10.40 |
 
-Wazuh agents on DC01 and CLIENT01 forward Windows Security events to the manager for analysis.
+All four machines run in VirtualBox on an isolated internal network with no route to the internet. Wazuh agents on DC01 and CLIENT01 forward Windows Security events to the manager for analysis.
+
+![The four virtual machines in VirtualBox](images/01-lab-virtualbox.png)
+*The four VMs: domain controller, workstation, SIEM and attacker, each snapshotted at the finished state.*
 
 ## The environment
 
@@ -39,13 +29,25 @@ Wazuh agents on DC01 and CLIENT01 forward Windows Security events to the manager
 - A honey account (`svc_backup`) that no legitimate process ever touches, so any logon attempt against it is suspicious by definition.
 - Failed-logon auditing enabled on both Windows hosts. This is off by default, and without it the attacks would generate no Event 4625 records at all, so turning it on is the first thing that makes any of the detection possible.
 
+![The six domain users listed in PowerShell](images/02-domain-users.png)
+*The six lab accounts in the LabUsers OU, including the `svc_backup` honey account.*
+
+![Both agents showing as active in the Wazuh dashboard](images/03-wazuh-agents.png)
+*DC01 and CLIENT01 reporting to Wazuh as active agents, ready to ship authentication events.*
+
 ## The attacks
 
 Two attacks launched from Kali with NetExec over SMB, chosen to sit at opposite ends of the noisy-versus-patient spectrum.
 
 **Attack A, slow password spray (MITRE T1110.003).** One common password tried against all six accounts, 40 to 60 seconds apart. This is how a careful attacker avoids account lockouts and blends into ordinary failure noise.
 
+![NetExec spraying one password across the six accounts](images/04-spray-netexec.png)
+*The slow spray: one password against every account, spaced out. Five failures and one success, the account with the weak password.*
+
 **Attack B, fast brute force (MITRE T1110.001).** Eight passwords fired at a single account as fast as the tool allows. Loud and obvious.
+
+![NetExec firing eight passwords at one account](images/06-bruteforce-netexec.png)
+*The fast brute force: eight guesses against a single account in seconds.*
 
 ## Detection with the default rules
 
@@ -54,18 +56,30 @@ Wazuh ships with rules for Windows authentication:
 - Rule **60122** logs each individual failed logon at level 5.
 - Rule **60204**, "Multiple Windows Logon Failures", aggregates them. It fires at level 10 once it sees `MS_FREQ` (8 by default) failures from one source within a 240-second window.
 
-The results were a clean split:
+The results were a clean split.
 
-- **Attack B was caught.** Eight failures in seconds comfortably crossed the threshold and raised a 60204 alert.
-- **Attack A was missed.** It produced only five failures (one account's password happened to be valid), spread across roughly four minutes. That is below the count threshold and stretched near the edge of the time window, so it generated nothing but scattered level-5 events. No aggregate alert ever fired.
+**Attack A was missed.** It produced only five failures (one account's password happened to be valid), spread across roughly four minutes. That is below the count threshold and stretched near the edge of the time window, so it generated nothing but scattered level-5 events. No aggregate alert ever fired.
 
-That gap is the whole point of the lab: a real spray slips straight past the out-of-the-box detection, and at level 5 it never rises above background noise.
+![Wazuh showing only individual level-5 logon failures from the spray](images/05-spray-default-rules.png)
+*The spray in Wazuh: every failure logged as a level-5 event (rule 60122), but no aggregate "multiple failures" alert. At level 5 it never rises above background noise.*
+
+**Attack B was caught.** Eight failures in seconds comfortably crossed the threshold and raised a 60204 alert.
+
+![The default aggregate rule firing on the brute force](images/07-default-60204.png)
+*The fast brute force did trip the default rule 60204 at level 10. The loud attack is caught out of the box; the patient one is not.*
+
+That gap is the whole point of the lab: a real spray slips straight past the out-of-the-box detection.
 
 ## Custom rules
 
 Two rules added to `local_rules.xml`.
 
 **100100, password spray.** It correlates failed logons and fires when four or more come from the same source IP against different usernames inside ten minutes. The "same attacker, many accounts, low volume" shape is exactly what the default aggregate cannot see.
+
+**100110, honey account.** It fires on any failed logon against `svc_backup`. Because the account is never used legitimately, a single hit is enough, so no frequency threshold is needed.
+
+![The two custom rules in the Wazuh rule editor](images/08-custom-rules-xml.png)
+*The two custom rules in `local_rules.xml`.*
 
 ```xml
 <rule id="100100" level="12" frequency="4" timeframe="600">
@@ -78,11 +92,7 @@ Two rules added to `local_rules.xml`.
     <id>T1110.003</id>
   </mitre>
 </rule>
-```
 
-**100110, honey account.** It fires on any failed logon against `svc_backup`. Because the account is never used legitimately, a single hit is enough, so no frequency threshold is needed.
-
-```xml
 <rule id="100110" level="12">
   <if_sid>60122</if_sid>
   <field name="win.eventdata.targetUserName">^svc_backup$</field>
@@ -95,6 +105,9 @@ Two rules added to `local_rules.xml`.
 
 Rerunning the same slow spray with these rules loaded raised a level-12 spray alert and a level-12 honey-account alert. The identical attack the defaults had scored at level 5 was now two high-severity alerts.
 
+![Both custom rules firing at level 12](images/09-custom-alerts.png)
+*The same slow spray, now caught: a level-12 "Password spray detected" alert and a level-12 "Honey account touched" alert.*
+
 ## Tuning out false positives
 
 A rule that fires on real attacks is only half the job. If it also alarms on ordinary mistakes, analysts learn to ignore it, and then it misses the real thing too.
@@ -102,6 +115,9 @@ A rule that fires on real attacks is only half the job. If it also alarms on ord
 To test for that I ran a normal-day scenario: four different users each mistyping their password once, at a keyboard. Rule 100100 false-positived. The reason is that interactive logons carry no real source address, so Windows records the IP as `-`, and four users failing from `-` looked identical to a spray from a single host.
 
 The fix was to scope the rule to the kind of logon a spray actually uses. Keyboard logins are logon type 2; the SMB spray is logon type 3. Adding one `logonType` condition (shown in the rule above) made 100100 ignore keyboard fumbles while still catching the network attack. I re-ran both tests to confirm: the typos went silent, the spray still fired.
+
+![Rule 100100 before and after tuning](images/10-tuning.png)
+*Rule 100100 over the session: the 15:58 alert is the false positive from keyboard typos. After adding the logon-type condition, the repeated typos raised nothing, while the real network spray still fired (16:08).*
 
 ## Results
 
