@@ -1,0 +1,35 @@
+<!--
+  Custom detection rules for the Active Directory attack detection lab.
+  Appended to /var/ossec/etc/rules/local_rules.xml on the Wazuh manager,
+  then validated with `/var/ossec/bin/wazuh-analysisd -t` and the manager restarted.
+-->
+<group name="local,authentication_failures,">
+
+  <!-- 100100: password spray.
+       Fires when 4+ failed NETWORK logons come from the same source IP against
+       different usernames within 10 minutes. The logonType ^3$ condition scopes it
+       to network logons, so interactive keyboard typos (logon type 2) do not trigger it. -->
+  <rule id="100100" level="12" frequency="4" timeframe="600">
+    <if_matched_sid>60122</if_matched_sid>
+    <field name="win.eventdata.logonType">^3$</field>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <not_same_field>win.eventdata.targetUserName</not_same_field>
+    <description>Password spray detected: 4+ failed network logons from one source IP to different accounts within 10 minutes</description>
+    <mitre>
+      <id>T1110.003</id>
+    </mitre>
+  </rule>
+
+  <!-- 100110: honey account.
+       svc_backup is never used legitimately, so a single failed logon against it
+       is enough to alert. No frequency threshold needed. -->
+  <rule id="100110" level="12">
+    <if_sid>60122</if_sid>
+    <field name="win.eventdata.targetUserName">^svc_backup$</field>
+    <description>Honey account touched: failed logon to unused service account svc_backup</description>
+    <mitre>
+      <id>T1110</id>
+    </mitre>
+  </rule>
+
+</group>

@@ -6,6 +6,23 @@ This is a home SOC lab I built to answer a practical detection-engineering quest
 
 The short answer is that the defaults catch a loud brute force but miss a slow, patient spray. This repository documents the build, the two attacks, the detection gap, the custom rules that close it, and the tuning that stops those rules firing on everyday mistyped passwords.
 
+## Objective
+
+Run the detection-engineering loop end to end on my own build: stand up a realistic Active Directory environment, emulate a known attack technique, check whether the SIEM's default rules catch it, write detection logic where they do not, and validate that the new rules fire on the attack without firing on normal activity. Password spraying (MITRE T1110.003) is the technique, because it is common, it defeats naive thresholds, and the gap between catching it and missing it is a clean test of the detection logic.
+
+## Contents
+
+- [Architecture](#architecture)
+- [The environment](#the-environment)
+- [The attacks](#the-attacks)
+- [Detection with the default rules](#detection-with-the-default-rules)
+- [Custom rules](#custom-rules)
+- [Tuning out false positives](#tuning-out-false-positives)
+- [Results](#results)
+- [Notes and findings](#notes-and-findings)
+- [Next steps](#next-steps)
+- [Repository layout](#repository-layout)
+
 ## Architecture
 
 ![Lab architecture: a Kali attacker, a Windows AD domain controller and workstation, and a Wazuh SIEM, all on an isolated network](images/architecture.svg)
@@ -134,6 +151,33 @@ A couple of things I ran into that are worth recording, because they are the kin
 
 - **Windows Server 2025 ships an SMB authentication rate limiter turned on by default**, a short delay applied after each failed logon. It partially blunted the spray on its own before I had written any detection, which is a useful real-world point: the newest Windows has some built-in mitigation. I disabled it in the lab so I could study the raw attack and the detection logic.
 - **NetExec 1.3.0 reuses a single TCP connection across a user list**, and Server 2025 drops that connection after the first failed authentication. Running one authentication attempt per connection is the reliable way to carry out the spray against it.
+
+## Next steps
+
+- Add Sysmon to both Windows hosts for richer process and network telemetry, and write detections against process-creation events, not just authentication logs.
+- Extend the attack set to other Active Directory techniques (Kerberoasting, AS-REP roasting, DCSync) and build a detection for each.
+- Replace the manual normal-day test with a small script that generates benign background noise, so the false-positive rate can be measured rather than eyeballed.
+- Forward high-severity alerts to a notification channel and measure time-to-alert.
+
+## Repository layout
+
+```
+.
+├── rules/
+│   └── local_rules.xml       # the two custom Wazuh rules (100100 spray, 100110 honey account)
+├── scripts/
+│   ├── create-users.ps1      # builds the AD users, groups and honey account on DC01
+│   └── enable-auditing.ps1   # turns on failed-logon auditing on the Windows hosts
+├── attack/
+│   ├── slow_spray.sh         # Attack A: slow password spray
+│   └── fast_bruteforce.sh    # Attack B: fast brute force
+├── wordlists/
+│   ├── users.txt
+│   └── passwords.txt
+└── images/                   # architecture diagram and screenshots
+```
+
+To reproduce: run `scripts/create-users.ps1` and `scripts/enable-auditing.ps1` on the domain, install the Wazuh agents on DC01 and CLIENT01, append `rules/local_rules.xml` to the manager's rules and restart it, then run the scripts in `attack/` from the Kali host. No credentials are stored in the repository: the deliberately weak lab password is passed to `create-users.ps1` and `slow_spray.sh` at runtime.
 
 ## Tools used
 
